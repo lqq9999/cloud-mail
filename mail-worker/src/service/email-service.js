@@ -10,6 +10,7 @@ import BizError from '../error/biz-error';
 import emailUtils from '../utils/email-utils';
 import fileUtils from '../utils/file-utils';
 import { Resend } from 'resend';
+import { isBrevoToken, sendBatchByBrevo, sendByBrevo } from './brevo-service';
 import attService from './att-service';
 import { parseHTML } from 'linkedom';
 import userService from './user-service';
@@ -647,8 +648,8 @@ const emailService = {
 		if (separate && sendParams.receiveEmail.length > 100) {
 			throw new BizError(t('resendRecipientLimit'));
 		}
-		// 批量接口不支持附件，包含正文转换得到的内嵌附件。
-		if (separate && sendParams.attachments.length > 0) {
+		// Resend 批量接口不支持附件，包含正文转换得到的内嵌附件；Brevo 逐封发送不受此限。
+		if (separate && sendParams.attachments.length > 0 && !isBrevoToken(resendToken)) {
 			throw new BizError(t('resendSeparateAttachments'));
 		}
 		let result;
@@ -661,23 +662,28 @@ const emailService = {
 			yield { error: { message: error.message } };
 			return;
 		}
-		if (result.error) {
-			yield { error: result.error };
-			return;
-		}
 		// 严格校验模式下，批量返回的邮件 ID 按提交顺序对应各收件人。
+		// Brevo 逐封发送中途失败时 data 里是已成功的那部分，先保存记录再报错误。
+		const sentItems = separate ? (result.data?.data || []) : null;
 		const items = separate
-			? sendParams.receiveEmail.map((address, index) => ({
-				receiveEmail: [address], id: result.data.data[index].id
+			? sentItems.map((item, index) => ({
+				receiveEmail: [sendParams.receiveEmail[index]], id: item.id
 			}))
 			: [{ receiveEmail: sendParams.receiveEmail, id: result.data?.id }];
 		const emails = [];
-		for (const item of items) {
-			emails.push(await this.saveSentEmail(c, {
-				...saveParams, receiveEmail: item.receiveEmail, providerId: item.id
-			}));
+		if (!result.error || (separate && items.length > 0)) {
+			for (const item of items) {
+				emails.push(await this.saveSentEmail(c, {
+					...saveParams, receiveEmail: item.receiveEmail, providerId: item.id
+				}));
+			}
 		}
-		yield { emails };
+		if (emails.length > 0) {
+			yield { emails };
+		}
+		if (result.error) {
+			yield { error: result.error };
+		}
 	},
 
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
@@ -739,6 +745,9 @@ const emailService = {
 
 	// 附件已在 Resend 处理器中校验，批量接口为每位收件人构造独立邮件。
 	async sendBatchByResend(resendToken, params) {
+		if (isBrevoToken(resendToken)) {
+			return sendBatchByBrevo(resendToken, params, await this.toResendAttachments(params.attachments));
+		}
 		const resend = new Resend(resendToken);
 		const sendForm = {
 			from: `${params.name} <${params.accountEmail}>`,
@@ -805,6 +814,9 @@ const emailService = {
 	},
 
 	async sendByResend(resendToken, params) {
+		if (isBrevoToken(resendToken)) {
+			return sendByBrevo(resendToken, params, await this.toResendAttachments(params.attachments));
+		}
 		const resend = new Resend(resendToken);
 
 		const sendForm = {
